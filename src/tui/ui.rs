@@ -1634,7 +1634,7 @@ fn build_bar_segment(width: usize, color: Color, label: &str) -> Span<'static> {
         let total_padding = width - label_len;
         let left_pad = total_padding / 2;
         let right_pad = total_padding - left_pad;
-        format!("{}{}{}", " ".repeat(left_pad), label, " ".repeat(right_pad),)
+        format!("{}{}{}", " ".repeat(left_pad), label, " ".repeat(right_pad))
     } else {
         " ".repeat(width)
     };
@@ -1654,15 +1654,11 @@ fn proportional_widths(values: &[u64], total: u64, width: usize) -> Vec<usize> {
     let mut widths: Vec<usize> = values
         .iter()
         .map(|&v| {
-            if total_128 == 0 {
-                0
-            } else {
-                // Round to nearest: (v * width + total/2) / total.
-                // Result is bounded by width (a usize), so truncation is safe.
-                #[allow(clippy::cast_possible_truncation)]
-                let w = (u128::from(v) * width_128 + total_128 / 2) / total_128;
-                w as usize
-            }
+            // Round to nearest; no proportion is defined for an empty total.
+            let rounded = (u128::from(v) * width_128 + total_128 / 2)
+                .checked_div(total_128)
+                .unwrap_or(0);
+            usize::try_from(rounded).unwrap_or(width)
         })
         .collect();
 

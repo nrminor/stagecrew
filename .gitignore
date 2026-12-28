@@ -56,6 +56,8 @@
 !/src/tui
 !/src/tui/mod.rs
 !/src/tui/dispatcher.rs
+!/src/tui/dispatcher
+!/src/tui/dispatcher/perf.rs
 !/src/tui/input.rs
 !/src/tui/ui.rs
 

@@ -4,6 +4,9 @@
 //! connection, processing read requests from the event loop via mpsc
 //! channels. This keeps the event loop free from blocking DB I/O.
 
+#[cfg(test)]
+mod perf;
+
 use std::path::{Path, PathBuf};
 
 use tokio::sync::mpsc;

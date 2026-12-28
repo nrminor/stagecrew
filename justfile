@@ -58,6 +58,10 @@ test-all:
 test-verbose:
     cargo nextest run --all-features --no-capture --no-tests=pass
 
+# Measure release-mode workloads on temporary data, optionally filtered by test name
+bench filter='':
+    cargo test --release --locked --bin stagecrew tui::dispatcher::perf::{{filter}} -- --ignored --nocapture --test-threads=1
+
 # === Building ===
 
 # Build debug binary
