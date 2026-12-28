@@ -127,7 +127,7 @@ jobs:
       
       - name: Verify macOS binary architecture
         if: runner.os == 'macOS'
-        run: lipo -verify_arch ${{ matrix.apple_arch }} target/${{ matrix.target }}/release/stagecrew
+        run: lipo target/${{ matrix.target }}/release/stagecrew -verify_arch ${{ matrix.apple_arch }}
 
       - name: Package
         run: |
