@@ -46,16 +46,23 @@ const SECS_PER_DAY: i64 = 86400;
 #[must_use = "expiration calculation result should be used"]
 pub fn calculate_expiration(countdown_start: i64, expiration_days: u32) -> i64 {
     let now = jiff::Timestamp::now();
+    expiration_deadline(countdown_start, expiration_days, now)
+        .duration_since(now)
+        .as_secs()
+        / SECS_PER_DAY
+}
+
+pub(crate) fn expiration_deadline(
+    countdown_start: i64,
+    expiration_days: u32,
+    now: jiff::Timestamp,
+) -> jiff::Timestamp {
     let start_ts = jiff::Timestamp::from_second(countdown_start).unwrap_or(now);
 
     // Calculate expiration timestamp (days as 24-hour periods)
     let expiration_secs = i64::from(expiration_days) * SECS_PER_DAY;
     let expiration_duration = jiff::SignedDuration::from_secs(expiration_secs);
-    let expires_at = start_ts.checked_add(expiration_duration).unwrap_or(now);
-
-    // Calculate days remaining (using 86400-second days)
-    let duration_remaining = expires_at.duration_since(now);
-    duration_remaining.as_secs() / SECS_PER_DAY
+    start_ts.checked_add(expiration_duration).unwrap_or(now)
 }
 
 /// Transition entries based on expiration and deferral status using per-root config.

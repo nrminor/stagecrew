@@ -397,6 +397,7 @@ pub struct App {
     /// expiration timeline, and quota pie chart. Updated on root selection
     /// change, user action, and scan completion.
     pub(crate) root_entries: Vec<Entry>,
+    dashboard: ui::Dashboard,
 
     /// Cached + sorted entries for the current directory. Feeds the main entry
     /// panel. Updated on navigation, user action, scan completion, and sort
@@ -827,6 +828,7 @@ impl App {
             roots: Vec::new(),
             data_version: None,
             root_entries: Vec::new(),
+            dashboard: ui::Dashboard::default(),
             dir_entries: Vec::new(),
             audit_entries: Vec::new(),
             loading: LoadingState::default(),
@@ -909,6 +911,7 @@ impl App {
             dispatcher::DbResult::RootEntries(entries) => {
                 self.loading.root_entries = false;
                 self.root_entries = entries;
+                self.dashboard = ui::Dashboard::default();
             }
             dispatcher::DbResult::DirEntries(entries) => {
                 self.loading.dir_entries = false;

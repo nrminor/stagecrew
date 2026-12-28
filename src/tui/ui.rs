@@ -14,7 +14,7 @@ use ratatui::widgets::{
 
 use crate::config::Config;
 use crate::removal::{DryRunResult, RemovalMethod};
-use crate::scanner::calculate_expiration;
+use crate::scanner::expiration_deadline;
 
 use super::TuiContext;
 
@@ -659,8 +659,11 @@ fn render_file_list_view(
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(v_chunks[0]);
 
-    // Render both top widgets
-    render_lifecycle_widget(app, config, frame, top_chunks[0]);
+    let now = jiff::Timestamp::now();
+    if !(app.dashboard.computed_at..app.dashboard.valid_until).contains(&now.as_second()) {
+        app.dashboard = Dashboard::compute(&app.root_entries, config, now);
+    }
+    render_lifecycle_widget(app, frame, top_chunks[0]);
     render_expiration_timeline(app, config, frame, top_chunks[1]);
 
     let content_area = v_chunks[1];
@@ -676,7 +679,7 @@ fn render_file_list_view(
             .split(content_area);
 
         // Render sidebar with tracked directories
-        render_sidebar(app, config, frame, h_chunks[0]);
+        render_sidebar(app, frame, h_chunks[0]);
 
         // Render main panel with entries from current path
         render_main_entry_panel(app, config, frame, h_chunks[1]);
@@ -687,13 +690,13 @@ fn render_file_list_view(
 }
 
 /// A single lifecycle category's file count and byte total, converted to unsigned.
+#[derive(Default)]
 struct LifecycleTally {
     files: u64,
     bytes: u64,
 }
 
-/// Pre-computed unsigned view of `Stats` for the overview widget, with pending
-/// and overdue merged into a single "overdue" bucket for display purposes.
+#[derive(Default)]
 struct LifecycleView {
     total_files: u64,
     total_bytes: u64,
@@ -703,113 +706,102 @@ struct LifecycleView {
     ignored: LifecycleTally,
 }
 
-impl From<&crate::db::Stats> for LifecycleView {
-    fn from(stats: &crate::db::Stats) -> Self {
-        // Clamp to zero before casting — the schema guarantees non-negative values,
-        // but defensive conversion avoids wrapping on corrupt data. The max(0) makes
-        // the cast safe; clippy can't prove this statically.
-        #[allow(clippy::cast_sign_loss)]
-        let clamp = |v: i64| -> u64 { v.max(0) as u64 };
+const TIMELINE_DAYS: usize = 30;
+const DAY: i64 = 86_400;
 
-        Self {
-            total_files: clamp(stats.total_files),
-            total_bytes: clamp(stats.total_size_bytes),
-            healthy: LifecycleTally {
-                files: clamp(stats.files_healthy),
-                bytes: clamp(stats.bytes_healthy),
-            },
-            warning: LifecycleTally {
-                files: clamp(stats.files_within_warning),
-                bytes: clamp(stats.bytes_within_warning),
-            },
-            overdue: LifecycleTally {
-                files: clamp(stats.files_overdue) + clamp(stats.files_pending_approval),
-                bytes: clamp(stats.bytes_overdue) + clamp(stats.bytes_pending_approval),
-            },
-            ignored: LifecycleTally {
-                files: clamp(stats.files_ignored),
-                bytes: clamp(stats.bytes_ignored),
-            },
-        }
-    }
+#[derive(Default, Clone, Copy)]
+struct Timeline {
+    future_buckets: [u64; TIMELINE_DAYS + 1],
+    overdue_count: u64,
+    overdue_bytes: i64,
+    future_count: u64,
+    future_bytes: i64,
 }
 
-impl LifecycleView {
-    /// Compute lifecycle view from a list of entries.
-    ///
-    /// Categorizes entries by lifecycle status based on their expiration state:
-    /// - Healthy: tracked entries with more than `warning_days` until expiration
-    /// - Warning: tracked entries within the warning period
-    /// - Overdue: entries past expiration
-    ///
-    /// Directories and removed entries are excluded from the tally.
-    /// Ignored entries contribute to the top-line total but are excluded from the
-    /// actionable lifecycle bars.
-    fn from_entries(entries: &[crate::db::Entry], config: &Config) -> Self {
-        let mut healthy = LifecycleTally { files: 0, bytes: 0 };
-        let mut warning = LifecycleTally { files: 0, bytes: 0 };
-        let mut overdue = LifecycleTally { files: 0, bytes: 0 };
-        let mut ignored = LifecycleTally { files: 0, bytes: 0 };
+/// A snapshot of the selected root, not the global, deduplicated stats.
+#[derive(Default)]
+pub(super) struct Dashboard {
+    lifecycle: LifecycleView,
+    timeline: Timeline,
+    computed_at: i64,
+    valid_until: i64,
+}
 
+impl Dashboard {
+    fn compute(entries: &[crate::db::Entry], config: &Config, now: jiff::Timestamp) -> Self {
+        let mut summary = Self {
+            computed_at: now.as_second(),
+            valid_until: i64::MAX,
+            ..Self::default()
+        };
         for entry in entries
             .iter()
             .filter(|e| !e.is_dir && e.status != "removed")
         {
-            // Clamp size to non-negative for safe casting
-            #[allow(clippy::cast_sign_loss)]
-            let size = entry.size_bytes.max(0) as u64;
-
-            if entry.status == "ignored" {
-                ignored.files += 1;
-                ignored.bytes += size;
-                continue;
-            }
-
-            // Calculate days remaining from the active countdown timestamp.
-            let days_remaining = if entry.status == "deferred" {
-                entry.deferred_until.map(|until| {
-                    let now = jiff::Timestamp::now().as_second();
-                    (until - now) / 86400
-                })
+            let days = if entry.status == "ignored" {
+                None
             } else {
-                entry
-                    .countdown_start
-                    .map(|cs| calculate_expiration(cs, config.expiration_days))
-                    .or_else(|| {
-                        if entry.status == "pending" || entry.status == "approved" {
-                            // Defensive fallback for historical rows missing countdown_start.
-                            Some(0)
-                        } else {
-                            None
-                        }
-                    })
+                summary.days_remaining(entry, config, now)
             };
+            let view = &mut summary.lifecycle;
+            let size = entry.size_bytes.max(0).cast_unsigned();
+            view.total_files += 1;
+            view.total_bytes += size;
+            let tally = match days {
+                _ if entry.status == "ignored" => &mut view.ignored,
+                Some(d) if d <= 0 => &mut view.overdue,
+                Some(d) if d <= i64::from(config.warning_days) => &mut view.warning,
+                _ => &mut view.healthy,
+            };
+            tally.files += 1;
+            tally.bytes += size;
 
-            match days_remaining {
-                Some(d) if d <= 0 => {
-                    overdue.files += 1;
-                    overdue.bytes += size;
-                }
-                Some(d) if d <= i64::from(config.warning_days) => {
-                    warning.files += 1;
-                    warning.bytes += size;
-                }
-                // None (no countdown_start) or Some with days > warning_days: assume healthy
-                _ => {
-                    healthy.files += 1;
-                    healthy.bytes += size;
+            // Day zero counts as overdue for the bars but as today on the timeline.
+            let timeline = &mut summary.timeline;
+            if let Some(days) = days {
+                if let Ok(index) = usize::try_from(days) {
+                    if let Some(bucket) = timeline.future_buckets.get_mut(index) {
+                        *bucket += 1;
+                        timeline.future_count += 1;
+                        timeline.future_bytes += entry.size_bytes;
+                    }
+                } else {
+                    timeline.overdue_count += 1;
+                    timeline.overdue_bytes += entry.size_bytes;
                 }
             }
         }
+        summary
+    }
 
-        Self {
-            total_files: healthy.files + warning.files + overdue.files + ignored.files,
-            total_bytes: healthy.bytes + warning.bytes + overdue.bytes + ignored.bytes,
-            healthy,
-            warning,
-            overdue,
-            ignored,
+    // Calculate the next bucket change with the same truncation as the table:
+    // deferrals use whole Unix seconds, countdowns use subsecond timestamps.
+    fn days_remaining(
+        &mut self,
+        entry: &crate::db::Entry,
+        config: &Config,
+        now: jiff::Timestamp,
+    ) -> Option<i64> {
+        let deferred = entry.status == "deferred";
+        let (due, days) = if deferred {
+            let due = entry.deferred_until?;
+            (due, due.saturating_sub(now.as_second()) / DAY)
+        } else if let Some(start) = entry.countdown_start {
+            let due = expiration_deadline(start, config.expiration_days, now);
+            (due.as_second(), due.duration_since(now).as_secs() / DAY)
+        } else {
+            return matches!(entry.status.as_str(), "approved" | "pending").then_some(0);
+        };
+        if days >= 0 {
+            // Zero lasts until the deadline is a whole day in the past.
+            let next = if days == 0 {
+                due.saturating_add(DAY)
+            } else {
+                due - days * DAY + i64::from(deferred)
+            };
+            self.valid_until = self.valid_until.min(next);
         }
+        Some(days)
     }
 }
 
@@ -825,12 +817,7 @@ impl LifecycleView {
 ///   Row 6: Bottom border
 ///
 /// If no root is selected, shows a placeholder message.
-fn render_lifecycle_widget(
-    app: &App,
-    config: &Config,
-    frame: &mut Frame,
-    area: ratatui::layout::Rect,
-) {
+fn render_lifecycle_widget(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
     let title = if app.loading.root_entries {
         "LIFECYCLE ..."
     } else {
@@ -847,7 +834,7 @@ fn render_lifecycle_widget(
         return;
     }
 
-    let view = LifecycleView::from_entries(&app.root_entries, config);
+    let view = &app.dashboard.lifecycle;
 
     // Split inner area: summary + divider on top (2 rows), bars below (3 rows)
     let v_chunks = Layout::default()
@@ -858,7 +845,7 @@ fn render_lifecycle_widget(
     let summary_area = v_chunks[0];
     let bars_area = v_chunks[1];
 
-    let summary_line = build_summary_line(&view, app.status_message.as_deref());
+    let summary_line = build_summary_line(view, app.status_message.as_deref());
 
     let full_divider = Line::from(Span::styled(
         "─".repeat(usize::from(summary_area.width)),
@@ -946,8 +933,6 @@ fn render_expiration_timeline(
     frame: &mut Frame,
     area: ratatui::layout::Rect,
 ) {
-    const TIMELINE_DAYS: usize = 30;
-
     let title = if app.loading.root_entries {
         "REMOVAL TIMELINE ..."
     } else {
@@ -968,52 +953,13 @@ fn render_expiration_timeline(
         return;
     }
 
-    // Separate overdue backlog from the upcoming 30-day distribution.
-    let mut future_buckets: [u64; TIMELINE_DAYS + 1] = [0; TIMELINE_DAYS + 1];
-    let mut overdue_count: u64 = 0;
-    let mut overdue_bytes: i64 = 0;
-    let mut future_count: u64 = 0;
-    let mut future_bytes: i64 = 0;
-
-    for entry in app
-        .root_entries
-        .iter()
-        .filter(|e| !e.is_dir && e.status != "removed" && e.status != "ignored")
-    {
-        // Calculate days until expiration using the effective countdown timestamp.
-        // Approved/pending entries still belong on their true due date in the timeline.
-        let days_remaining = if entry.status == "deferred" {
-            entry.deferred_until.map(|until| {
-                let now = jiff::Timestamp::now().as_second();
-                (until - now) / 86400
-            })
-        } else {
-            entry
-                .countdown_start
-                .map(|cs| calculate_expiration(cs, config.expiration_days))
-                .or_else(|| {
-                    if entry.status == "pending" || entry.status == "approved" {
-                        // Defensive fallback when historical records are missing countdown_start.
-                        Some(0)
-                    } else {
-                        None
-                    }
-                })
-        };
-
-        if let Some(days) = days_remaining {
-            if days < 0 {
-                overdue_count += 1;
-                overdue_bytes += entry.size_bytes;
-            } else if days <= i64::try_from(TIMELINE_DAYS).unwrap_or(i64::MAX) {
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                let bucket_idx = days as usize;
-                future_buckets[bucket_idx] += 1;
-                future_count += 1;
-                future_bytes += entry.size_bytes;
-            }
-        }
-    }
+    let Timeline {
+        future_buckets,
+        overdue_count,
+        overdue_bytes,
+        future_count,
+        future_bytes,
+    } = app.dashboard.timeline;
 
     // Debug: log non-zero buckets so we can verify deferred entries land correctly.
     if tracing::enabled!(tracing::Level::DEBUG) {
@@ -1354,7 +1300,7 @@ fn pluralize_files(count: u64) -> String {
 // Allow: This function handles multiple early-return cases for different states (no root,
 // error, no target) before the main rendering logic. Breaking it up would obscure the flow.
 #[allow(clippy::too_many_lines)]
-fn render_quota_widget(app: &App, config: &Config, frame: &mut Frame, area: ratatui::layout::Rect) {
+fn render_quota_widget(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
     // Render a bordered block for the quota widget
     let title = if app.loading.root_entries {
         "QUOTA ..."
@@ -1400,7 +1346,7 @@ fn render_quota_widget(app: &App, config: &Config, frame: &mut Frame, area: rata
 
     // Categorize bytes using exactly the same lifecycle logic as the top widget.
     // This keeps the quota pie and lifecycle bars semantically aligned.
-    let view = LifecycleView::from_entries(&app.root_entries, config);
+    let view = &app.dashboard.lifecycle;
     let clamp_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     let (healthy_bytes, warning_bytes, overdue_bytes) = (
         clamp_i64(view.healthy.bytes),
@@ -1689,7 +1635,7 @@ fn proportional_widths(values: &[u64], total: u64, width: usize) -> Vec<usize> {
 }
 
 /// Render the sidebar showing tracked roots and quota widget.
-fn render_sidebar(app: &mut App, config: &Config, frame: &mut Frame, area: ratatui::layout::Rect) {
+fn render_sidebar(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
     // Split sidebar: roots list on top, quota widget on bottom (fixed 14 rows)
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1703,7 +1649,7 @@ fn render_sidebar(app: &mut App, config: &Config, frame: &mut Frame, area: ratat
     render_roots_list(app, frame, roots_area);
 
     // Render quota widget
-    render_quota_widget(app, config, frame, quota_area);
+    render_quota_widget(app, frame, quota_area);
 }
 
 /// Render the roots list in the sidebar.
@@ -3653,6 +3599,29 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_tracks_deferred_day_zero_and_backlog() -> color_eyre::Result<()> {
+        let mut file = test_entry("/file", 100, None);
+        file.status = "deferred".into();
+        file.deferred_until = Some(2 * DAY);
+        let entries = [file];
+        let config = Config::default();
+        let at = |sec| {
+            jiff::Timestamp::from_second(sec).map(|now| Dashboard::compute(&entries, &config, now))
+        };
+        let tomorrow = at(DAY)?;
+        assert_eq!(tomorrow.valid_until, DAY + 1);
+        assert_eq!(tomorrow.timeline.future_buckets[1], 1);
+        let today = at(DAY + 1)?;
+        assert_eq!(today.valid_until, 3 * DAY);
+        assert_eq!(today.timeline.future_buckets[0], 1);
+        assert_eq!(today.lifecycle.overdue.bytes, 100);
+        let backlog = at(3 * DAY)?;
+        assert_eq!(backlog.timeline.overdue_count, 1);
+        assert_eq!(backlog.timeline.future_count, 0);
+        Ok(())
+    }
+
+    #[test]
     fn lifecycle_view_includes_ignored_in_totals_only() {
         let now = jiff::Timestamp::now().as_second();
         let config = Config::default();
@@ -3664,7 +3633,8 @@ mod tests {
         let mut ignored = test_entry("/ignored.txt", 200, Some(now));
         ignored.status = "ignored".to_string();
 
-        let view = LifecycleView::from_entries(&[healthy, ignored], &config);
+        let view =
+            Dashboard::compute(&[healthy, ignored], &config, jiff::Timestamp::now()).lifecycle;
 
         assert_eq!(view.healthy.files, 1);
         assert_eq!(view.healthy.bytes, 100);
