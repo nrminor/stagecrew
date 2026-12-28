@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use jwalk::WalkDir;
+use jwalk::WalkDirGeneric;
 
 use crate::audit::{AuditAction, AuditActorSource, AuditEvent, AuditService};
 use crate::config::{AppConfig, Config};
@@ -772,29 +772,32 @@ fn scan_directory_tree(root: &Path) -> ScanResult {
     let mut files_found: Vec<ScannedFile> = Vec::new();
     let mut discovered_paths: HashSet<PathBuf> = HashSet::new();
 
-    // Walk the tree in parallel
-    for entry in WalkDir::new(root)
+    // Gather metadata on jwalk's existing directory workers. A failed stat
+    // skips only the entry, not traversal of any readable children.
+    let walk = WalkDirGeneric::<((), Option<FileMetadata>)>::new(root)
         .skip_hidden(false)
         .follow_links(false)
-        .into_iter()
-        .filter_map(|e| match e {
-            Ok(entry) => Some(entry),
-            Err(e) => {
-                // Log permission errors and continue scanning
-                tracing::warn!("Skipping entry due to error: {e}");
-                None
+        .process_read_dir(|_, _, (), entries| {
+            for entry in entries.iter_mut().flatten() {
+                let path = entry.path();
+                match get_metadata(&path) {
+                    Ok(metadata) => entry.client_state = Some(metadata),
+                    Err(e) => tracing::warn!("Failed to get metadata for {}: {e}", path.display()),
+                }
             }
-        })
-    {
-        let path = entry.path();
+        });
 
-        // Get metadata for the entry
-        let metadata = match get_metadata(&path) {
-            Ok(m) => m,
+    for entry in walk {
+        let entry = match entry {
+            Ok(entry) => entry,
             Err(e) => {
-                tracing::warn!("Failed to get metadata for {}: {e}", path.display());
+                tracing::warn!("Skipping entry due to error: {e}");
                 continue;
             }
+        };
+        let path = entry.path();
+        let Some(metadata) = entry.client_state else {
+            continue;
         };
 
         if metadata.is_dir {
@@ -859,6 +862,7 @@ fn scan_directory_tree(root: &Path) -> ScanResult {
 }
 
 /// File metadata collected during scan.
+#[derive(Debug)]
 struct FileMetadata {
     size_bytes: u64,
     mtime: Option<jiff::Timestamp>,
