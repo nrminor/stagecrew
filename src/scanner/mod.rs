@@ -1,6 +1,6 @@
 //! Filesystem scanning logic.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -768,7 +768,7 @@ impl Default for Scanner {
 fn scan_directory_tree(root: &Path) -> ScanResult {
     let mut total_files = 0u64;
     let mut total_size_bytes = 0u64;
-    let mut dir_map: HashMap<PathBuf, DirectoryAggregator> = HashMap::new();
+    let mut dir_map: BTreeMap<PathBuf, DirectoryAggregator> = BTreeMap::new();
     let mut files_found: Vec<ScannedFile> = Vec::new();
     let mut discovered_paths: HashSet<PathBuf> = HashSet::new();
 
@@ -798,15 +798,7 @@ fn scan_directory_tree(root: &Path) -> ScanResult {
         };
 
         if metadata.is_dir {
-            discovered_paths.insert(path.clone());
-            dir_map
-                .entry(path.clone())
-                .or_insert_with(|| DirectoryAggregator {
-                    path: path.clone(),
-                    size_bytes: 0,
-                    file_count: 0,
-                    oldest_mtime: None,
-                });
+            dir_map.entry(path).or_default();
             continue;
         }
 
@@ -825,44 +817,37 @@ fn scan_directory_tree(root: &Path) -> ScanResult {
 
         discovered_paths.insert(path.clone());
 
+        let parent = dir_map.entry(parent_dir.clone()).or_default();
+        parent.file_count += 1;
+        parent.include(metadata.size_bytes, metadata.mtime);
         files_found.push(ScannedFile {
-            path: path.clone(),
-            parent_path: parent_dir.clone(),
+            path,
+            parent_path: parent_dir,
             size_bytes: metadata.size_bytes,
             mtime: metadata.mtime,
         });
-
-        // Track direct file count for the immediate parent directory.
-        let parent_agg = dir_map
-            .entry(parent_dir.clone())
-            .or_insert_with(|| DirectoryAggregator {
-                path: parent_dir.clone(),
-                size_bytes: 0,
-                file_count: 0,
-                oldest_mtime: None,
-            });
-        parent_agg.file_count += 1;
-
-        accumulate_recursive_dir_stats(
-            &mut dir_map,
-            &mut discovered_paths,
-            parent_dir.as_path(),
-            root,
-            metadata.size_bytes,
-            metadata.mtime,
-        );
     }
 
-    // Convert aggregators to DirectoryInfo
-    let directories_found = dir_map
-        .into_values()
-        .map(|agg| DirectoryInfo {
-            path: agg.path,
-            size_bytes: agg.size_bytes,
-            file_count: agg.file_count,
-            oldest_mtime: agg.oldest_mtime,
-        })
-        .collect();
+    // A path sorts after its ancestors. Popping the last key therefore finalizes
+    // each child before its parent, even when traversal skipped a parent stat.
+    let mut directories_found = Vec::with_capacity(dir_map.len());
+    while let Some((path, totals)) = dir_map.pop_last() {
+        if path != root
+            && let Some(parent) = path.parent().filter(|p| p.starts_with(root))
+        {
+            dir_map
+                .entry(parent.to_path_buf())
+                .or_default()
+                .include(totals.size_bytes, totals.oldest_mtime);
+        }
+        discovered_paths.insert(path.clone());
+        directories_found.push(DirectoryInfo {
+            path,
+            size_bytes: totals.size_bytes,
+            file_count: totals.file_count,
+            oldest_mtime: totals.oldest_mtime,
+        });
+    }
 
     ScanResult {
         total_files,
@@ -870,45 +855,6 @@ fn scan_directory_tree(root: &Path) -> ScanResult {
         directories_found,
         files_found,
         discovered_paths,
-    }
-}
-
-fn accumulate_recursive_dir_stats(
-    dir_map: &mut HashMap<PathBuf, DirectoryAggregator>,
-    discovered_paths: &mut HashSet<PathBuf>,
-    parent_dir: &Path,
-    root: &Path,
-    size_bytes: u64,
-    mtime: Option<jiff::Timestamp>,
-) {
-    let mut current = Some(parent_dir);
-    while let Some(dir) = current {
-        if !dir.starts_with(root) {
-            break;
-        }
-        discovered_paths.insert(dir.to_path_buf());
-
-        let agg = dir_map
-            .entry(dir.to_path_buf())
-            .or_insert_with(|| DirectoryAggregator {
-                path: dir.to_path_buf(),
-                size_bytes: 0,
-                file_count: 0,
-                oldest_mtime: None,
-            });
-        agg.size_bytes += size_bytes;
-        if let Some(ts) = mtime {
-            agg.oldest_mtime = Some(match agg.oldest_mtime {
-                Some(existing) if ts < existing => ts,
-                Some(existing) => existing,
-                None => ts,
-            });
-        }
-
-        if dir == root {
-            break;
-        }
-        current = dir.parent();
     }
 }
 
@@ -948,11 +894,20 @@ fn get_metadata(path: &Path) -> Result<FileMetadata> {
 }
 
 /// Intermediate structure for aggregating directory statistics.
+#[derive(Default)]
 struct DirectoryAggregator {
-    path: PathBuf,
     size_bytes: u64,
     file_count: u64,
     oldest_mtime: Option<jiff::Timestamp>,
+}
+
+impl DirectoryAggregator {
+    fn include(&mut self, bytes: u64, mtime: Option<jiff::Timestamp>) {
+        self.size_bytes += bytes;
+        if let Some(ts) = mtime {
+            self.oldest_mtime = Some(self.oldest_mtime.map_or(ts, |old| old.min(ts)));
+        }
+    }
 }
 
 /// Result of a filesystem scan.
@@ -1151,6 +1106,29 @@ mod tests {
             subdir_agg.size_bytes, 500,
             "Subdir files should total 500 bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn rollup_keeps_direct_counts_and_nested_oldest_timestamp() -> color_eyre::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let leaf = root.join("a/b/c");
+        fs::create_dir_all(&leaf)?;
+        fs::write(leaf.join("old"), b"123")?;
+        set_file_mtime(leaf.join("old"), FileTime::from_unix_time(1234, 0))?;
+        fs::write(root.join("z"), b"45")?;
+        let result = Scanner::new().scan(&root).await?;
+        assert_eq!(result.directories_found.len(), 4);
+        for dir in &result.directories_found {
+            assert!(result.discovered_paths.contains(&dir.path));
+            assert_eq!(dir.oldest_mtime.map(jiff::Timestamp::as_second), Some(1234));
+            assert_eq!(
+                dir.file_count,
+                u64::from(dir.path == root || dir.path == leaf)
+            );
+            assert_eq!(dir.size_bytes, if dir.path == root { 5 } else { 3 });
+        }
+        Ok(())
     }
 
     #[tokio::test]
