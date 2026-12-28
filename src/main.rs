@@ -754,12 +754,8 @@ mod tests {
     }
 
     #[test]
-    fn format_bytes_large_value_does_not_panic() {
-        // Verify we handle large values gracefully (u64::MAX ≈ 18.4 EB)
-        let result = format_bytes(u64::MAX);
-        assert!(!result.is_empty());
-        // Should show in PB since that's our largest unit
-        assert!(result.contains("PB"));
+    fn format_bytes_max_value_uses_largest_unit() {
+        assert_eq!(format_bytes(u64::MAX), "18446.7 PB");
     }
 
     #[test]

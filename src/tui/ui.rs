@@ -1791,15 +1791,10 @@ fn render_main_entry_panel(
     };
 
     // Compute search matches for highlighting
-    let search_match_set: std::collections::HashSet<usize> = app
-        .search_query
-        .as_ref()
-        .map(|q| {
-            super::input::find_search_matches(&app.dir_entries, q)
-                .into_iter()
-                .collect()
-        })
-        .unwrap_or_default();
+    let search_match_set: std::collections::HashSet<usize> =
+        super::input::compute_search_matches(app)
+            .into_iter()
+            .collect();
 
     let entry_rows = &app.dir_entries;
 

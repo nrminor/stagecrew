@@ -18,10 +18,7 @@ pub(crate) struct InputHandler;
 ///
 /// Operates on the already-sorted entry rows so indices correspond to what the
 /// user sees on screen.
-pub(super) fn find_search_matches(
-    entry_rows: &[(crate::db::Entry, i64)],
-    query: &str,
-) -> Vec<usize> {
+fn find_search_matches(entry_rows: &[(crate::db::Entry, i64)], query: &str) -> Vec<usize> {
     if query.is_empty() {
         return Vec::new();
     }
@@ -45,7 +42,7 @@ pub(super) fn find_search_matches(
 /// Returns indices into `app.dir_entries` where the filename contains
 /// the active search query (case-insensitive). Returns an empty vec if
 /// there is no active search query.
-fn compute_search_matches(app: &App) -> Vec<usize> {
+pub(super) fn compute_search_matches(app: &App) -> Vec<usize> {
     let query = match &app.search_query {
         Some(q) if !q.is_empty() => q,
         _ => return Vec::new(),
@@ -1390,8 +1387,7 @@ impl InputHandler {
             // No selection - use currently focused entry
             entry_rows
                 .get(app.entry_selected_index)
-                .map(|(entry, _)| vec![entry.path.clone()])
-                .unwrap_or_default()
+                .map_or_else(Vec::new, |(entry, _)| vec![entry.path.clone()])
         } else {
             // Use selected entries
             entry_rows
@@ -3079,7 +3075,7 @@ mod tests {
     fn find_search_matches_empty_query_returns_empty() {
         let entry_rows: Vec<(crate::db::Entry, i64)> = Vec::new();
         let matches = find_search_matches(&entry_rows, "");
-        assert!(matches.is_empty());
+        assert_eq!(matches, Vec::<usize>::new());
     }
 
     #[test]
@@ -3105,7 +3101,7 @@ mod tests {
         sort_entry_rows(&mut entry_rows, SortMode::Expiration);
 
         let matches = find_search_matches(&entry_rows, "zzzzz");
-        assert!(matches.is_empty());
+        assert_eq!(matches, Vec::<usize>::new());
     }
 
     #[test]

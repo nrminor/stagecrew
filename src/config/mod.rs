@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn config_default_values() {
         let config = Config::default();
-        assert!(config.tracked_paths.is_empty());
+        assert_eq!(config.tracked_paths, Vec::<PathBuf>::new());
         assert_eq!(config.expiration_days, 90);
         assert_eq!(config.warning_days, 14);
         assert!(!config.auto_remove);
