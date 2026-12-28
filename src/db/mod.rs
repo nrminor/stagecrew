@@ -171,6 +171,10 @@ impl Database {
 
         self.migrate_schema()?;
 
+        // The ordered directory index also covers the old two-column prefix.
+        self.conn
+            .execute_batch("DROP INDEX IF EXISTS idx_entries_root_parent_path;")?;
+
         Ok(())
     }
 
@@ -244,7 +248,7 @@ impl Database {
              ALTER TABLE entries_new RENAME TO entries;
 
              CREATE INDEX IF NOT EXISTS idx_entries_root_id ON entries(root_id);
-             CREATE INDEX IF NOT EXISTS idx_entries_root_parent_path ON entries(root_id, parent_path);
+             CREATE INDEX IF NOT EXISTS idx_entries_directory_order ON entries(root_id, parent_path, path);
              CREATE INDEX IF NOT EXISTS idx_entries_root_status ON entries(root_id, status);
              CREATE INDEX IF NOT EXISTS idx_entries_root_is_dir_status ON entries(root_id, is_dir, status);
              CREATE INDEX IF NOT EXISTS idx_entries_mtime ON entries(mtime);
@@ -1646,7 +1650,7 @@ mod tests {
 
         let expected = [
             "idx_entries_root_id",
-            "idx_entries_root_parent_path",
+            "idx_entries_directory_order",
             "idx_entries_root_status",
             "idx_entries_root_is_dir_status",
             "idx_entries_mtime",
@@ -1660,6 +1664,30 @@ mod tests {
                 "missing index '{idx}', found: {indexes:?}"
             );
         }
+    }
+
+    #[test]
+    fn reopening_replaces_unordered_directory_index() -> color_eyre::Result<()> {
+        let (file, db) = temp_database();
+        db.conn().execute_batch(
+            "DROP INDEX idx_entries_directory_order;
+            CREATE INDEX idx_entries_root_parent_path ON entries(root_id, parent_path);",
+        )?;
+        drop(db);
+        let db = Database::open(file.path())?;
+        let mut stmt = db.conn().prepare(
+            "SELECT name FROM pragma_index_info('idx_entries_directory_order') ORDER BY seqno",
+        )?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(columns, ["root_id", "parent_path", "path"]);
+        assert!(
+            !db.conn()
+                .prepare("PRAGMA index_info(idx_entries_root_parent_path)")?
+                .exists([])?
+        );
+        Ok(())
     }
 
     #[test]

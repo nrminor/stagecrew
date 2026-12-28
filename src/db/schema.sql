@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 -- Indexes for common queries
 CREATE INDEX IF NOT EXISTS idx_entries_root_id ON entries(root_id);
-CREATE INDEX IF NOT EXISTS idx_entries_root_parent_path ON entries(root_id, parent_path);
+CREATE INDEX IF NOT EXISTS idx_entries_directory_order ON entries(root_id, parent_path, path);
 CREATE INDEX IF NOT EXISTS idx_entries_root_status ON entries(root_id, status);
 CREATE INDEX IF NOT EXISTS idx_entries_root_is_dir_status ON entries(root_id, is_dir, status);
 CREATE INDEX IF NOT EXISTS idx_entries_mtime ON entries(mtime);
