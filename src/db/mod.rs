@@ -1,5 +1,7 @@
 //! Database schema, queries, and migrations.
 
+mod migrate;
+
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
@@ -136,7 +138,7 @@ impl Database {
     /// - Schema initialization fails
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-        let db = Self { conn };
+        let mut db = Self { conn };
         db.initialize()?;
         Ok(db)
     }
@@ -145,7 +147,7 @@ impl Database {
     ///
     /// Enables WAL mode for concurrent access and foreign key constraints,
     /// then creates all tables and indexes if they don't exist.
-    fn initialize(&self) -> Result<()> {
+    fn initialize(&mut self) -> Result<()> {
         // Enable WAL mode for concurrent access across multiple users.
         // This must be done before any other operations.
         self.conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -166,172 +168,7 @@ impl Database {
         // Enable foreign key constraint enforcement.
         self.conn.pragma_update(None, "foreign_keys", "ON")?;
 
-        // Run schema creation (idempotent with IF NOT EXISTS).
-        self.conn.execute_batch(include_str!("schema.sql"))?;
-
-        self.migrate_schema()?;
-
-        // The ordered directory index also covers the old two-column prefix.
-        self.conn
-            .execute_batch("DROP INDEX IF EXISTS idx_entries_root_parent_path;")?;
-
-        Ok(())
-    }
-
-    /// Apply ordered schema migrations until the database reaches the current version.
-    fn migrate_schema(&self) -> Result<()> {
-        let version = self.user_version()?;
-
-        match version {
-            0 => {
-                self.migrate_v0_to_v1()?;
-                self.set_user_version(1)?;
-                self.migrate_v1_to_v2()?;
-                self.set_user_version(SCHEMA_VERSION)?;
-                Ok(())
-            }
-            1 => {
-                self.migrate_v1_to_v2()?;
-                self.set_user_version(SCHEMA_VERSION)?;
-                Ok(())
-            }
-            SCHEMA_VERSION => Ok(()),
-            other => Err(Error::Config(format!(
-                "Unsupported database schema version {other}; expected {SCHEMA_VERSION}"
-            ))),
-        }
-    }
-
-    /// Migrate legacy unversioned databases into the versioned schema flow.
-    fn migrate_v0_to_v1(&self) -> Result<()> {
-        self.migrate_audit_log_if_needed()
-    }
-
-    fn migrate_v1_to_v2(&self) -> Result<()> {
-        tracing::info!("Migrating entries table to root-scoped uniqueness");
-
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute_batch(
-            "DROP INDEX IF EXISTS idx_entries_root_id;
-             DROP INDEX IF EXISTS idx_entries_parent_path;
-             DROP INDEX IF EXISTS idx_entries_status;
-             DROP INDEX IF EXISTS idx_entries_mtime;
-
-             CREATE TABLE entries_new (
-                 id INTEGER PRIMARY KEY,
-                 root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
-                 path TEXT NOT NULL,
-                 parent_path TEXT NOT NULL,
-                 is_dir INTEGER NOT NULL DEFAULT 0,
-                 size_bytes INTEGER NOT NULL DEFAULT 0,
-                 mtime INTEGER,
-                 tracked_since INTEGER,
-                 countdown_start INTEGER,
-                 status TEXT NOT NULL DEFAULT 'tracked'
-                     CHECK (status IN ('tracked', 'pending', 'approved', 'deferred', 'ignored', 'removed', 'blocked')),
-                 deferred_until INTEGER,
-                 created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
-                 updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
-                 UNIQUE(root_id, path)
-             );
-
-             INSERT INTO entries_new (
-                 id, root_id, path, parent_path, is_dir, size_bytes, mtime,
-                 tracked_since, countdown_start, status, deferred_until, created_at, updated_at
-             )
-             SELECT
-                 id, root_id, path, parent_path, is_dir, size_bytes, mtime,
-                 tracked_since, countdown_start, status, deferred_until, created_at, updated_at
-             FROM entries;
-
-             DROP TABLE entries;
-             ALTER TABLE entries_new RENAME TO entries;
-
-             CREATE INDEX IF NOT EXISTS idx_entries_root_id ON entries(root_id);
-             CREATE INDEX IF NOT EXISTS idx_entries_directory_order ON entries(root_id, parent_path, path);
-             CREATE INDEX IF NOT EXISTS idx_entries_root_status ON entries(root_id, status);
-             CREATE INDEX IF NOT EXISTS idx_entries_root_is_dir_status ON entries(root_id, is_dir, status);
-             CREATE INDEX IF NOT EXISTS idx_entries_mtime ON entries(mtime);
-             CREATE INDEX IF NOT EXISTS idx_entries_path ON entries(path);",
-        )?;
-        tx.commit()?;
-
-        tracing::info!("entries table migration complete");
-        Ok(())
-    }
-
-    fn user_version(&self) -> Result<i64> {
-        self.conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(Into::into)
-    }
-
-    fn set_user_version(&self, version: i64) -> Result<()> {
-        self.conn.pragma_update(None, "user_version", version)?;
-        Ok(())
-    }
-
-    /// Migrate the `audit_log` table if it uses the old schema (missing new columns).
-    ///
-    /// This detects whether the table exists but lacks the `actor_source` column,
-    /// then rebuilds it in a transaction to add the new fields while preserving
-    /// all existing rows. New columns are filled with NULL for historical data.
-    fn migrate_audit_log_if_needed(&self) -> Result<()> {
-        // Check whether audit_log exists at all. If not, schema.sql will create it.
-        let table_exists: bool = self.conn.query_row(
-            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='audit_log'",
-            [],
-            |row| row.get(0),
-        )?;
-        if !table_exists {
-            return Ok(());
-        }
-
-        // Check whether the new columns already exist.
-        let has_actor_source: bool = self.conn.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('audit_log') WHERE name='actor_source'",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_actor_source {
-            return Ok(());
-        }
-
-        tracing::info!("Migrating audit_log table to expanded schema");
-
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE audit_log_new (
-                id INTEGER PRIMARY KEY,
-                timestamp INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
-                user TEXT NOT NULL,
-                action TEXT NOT NULL
-                    CHECK (action IN ('approve', 'unapprove', 'defer', 'ignore', 'unignore', 'remove', 'scan', 'undo', 'config_change')),
-                target_path TEXT,
-                details TEXT,
-                entry_id INTEGER REFERENCES entries(id) ON DELETE SET NULL,
-                actor_source TEXT,
-                root_id INTEGER,
-                outcome TEXT,
-                status_before TEXT,
-                status_after TEXT
-            );
-
-            INSERT INTO audit_log_new (id, timestamp, user, action, target_path, details, entry_id)
-                SELECT id, timestamp, user, action, target_path, details, entry_id
-                FROM audit_log;
-
-            DROP TABLE audit_log;
-
-            ALTER TABLE audit_log_new RENAME TO audit_log;
-
-            CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);"
-        )?;
-        tx.commit()?;
-
-        tracing::info!("audit_log migration complete");
-        Ok(())
+        migrate::initialize(&mut self.conn)
     }
 
     /// Get a reference to the underlying connection.
@@ -1810,6 +1647,13 @@ mod tests {
                 .expect("create legacy schema");
             conn.execute("INSERT INTO roots (path) VALUES (?1)", ["/legacy-root"])
                 .expect("insert legacy root");
+            conn.execute_batch(
+                "INSERT INTO entries(id, root_id, path, parent_path)
+                 VALUES(8, 1, '/legacy-root/a', '/legacy-root');
+                 INSERT INTO audit_log(user, action, target_path, entry_id, actor_source)
+                 VALUES('user','defer','/legacy-root/a',8,'tui');",
+            )
+            .expect("seed linked event");
             conn.pragma_update(None, "user_version", 0)
                 .expect("clear user_version");
         }
@@ -1818,6 +1662,13 @@ mod tests {
         let roots = db.list_roots().expect("list roots after upgrade");
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].path, PathBuf::from("/legacy-root"));
+        let link: (Option<i64>, String) = db
+            .conn
+            .query_row("SELECT entry_id, actor_source FROM audit_log", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .expect("read migrated event");
+        assert_eq!(link, (Some(8), "tui".to_string()));
 
         let unique_indexes: i64 = db
             .conn

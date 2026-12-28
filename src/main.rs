@@ -187,12 +187,8 @@ fn handle_init(paths: &AppPaths, non_interactive: bool, dry_run: bool) -> Result
         return Ok(());
     }
 
-    config.save(paths).context("Failed to save configuration")?;
-    if config_exists {
-        eprintln!("Configuration updated at: {}", config_path.display());
-    } else {
-        eprintln!("Configuration initialized at: {}", config_path.display());
-    }
+    // Never overwrite the config if the database cannot be upgraded.
+    config.validate()?;
 
     // Initialize database (idempotent operation)
     let db_path = paths
@@ -201,6 +197,13 @@ fn handle_init(paths: &AppPaths, non_interactive: bool, dry_run: bool) -> Result
 
     let db_exists = db_path.exists();
     Database::open(&db_path).context("Failed to open database")?;
+
+    config.save(paths).context("Failed to save configuration")?;
+    if config_exists {
+        eprintln!("Configuration updated at: {}", config_path.display());
+    } else {
+        eprintln!("Configuration initialized at: {}", config_path.display());
+    }
 
     if db_exists {
         eprintln!(

@@ -44,6 +44,7 @@
 !/src/config/mod.rs
 !/src/db
 !/src/db/mod.rs
+!/src/db/migrate.rs
 !/src/db/schema.sql
 !/src/scanner
 !/src/scanner/mod.rs
@@ -64,4 +65,7 @@
 # === Allowed: Tests ===
 !/tests
 !/tests/integration.rs
+!/tests/migration.rs
+!/tests/fixtures
+!/tests/fixtures/directories.sql
 !/tests/cli_add.rs
