@@ -36,6 +36,7 @@ pub(crate) enum DbRequest {
         parent_path: PathBuf,
         expiration_days: u32,
         sort_mode: SortMode,
+        since: Option<i64>,
     },
     /// Compute live stats and nearest expiration timestamp.
     Stats { root_configs: Vec<RootStatConfig> },
@@ -120,7 +121,9 @@ pub(crate) struct UndoWrite {
 pub(crate) enum DbResult {
     // -- Read results --
     /// List of tracked roots.
-    Roots(Vec<Root>),
+    Roots(Vec<Root>, Option<i64>),
+    /// Another connection committed since the last full read.
+    RefreshRequired,
     /// Entries for a root (lifecycle, timeline, quota).
     RootEntries(Vec<Entry>),
     /// Sorted directory entries with `days_remaining`.
@@ -201,32 +204,6 @@ impl DbDispatcher {
             tracing::warn!("DB dispatcher channel full, dropping request: {e}");
         }
     }
-
-    /// Convenience: dispatch all read requests needed to fully refresh
-    /// the view. Called after scan completion, user actions, and startup.
-    pub fn dispatch_refresh_all(
-        &self,
-        current_root_id: Option<i64>,
-        current_path: &Path,
-        current_expiration_days: u32,
-        root_configs: Vec<RootStatConfig>,
-        sort_mode: SortMode,
-    ) {
-        self.send(DbRequest::Roots);
-        if let Some(root_id) = current_root_id {
-            self.send(DbRequest::RootEntries { root_id });
-            if !current_path.as_os_str().is_empty() {
-                self.send(DbRequest::DirEntries {
-                    root_id,
-                    parent_path: current_path.to_path_buf(),
-                    expiration_days: current_expiration_days,
-                    sort_mode,
-                });
-            }
-        }
-        self.send(DbRequest::Stats { root_configs });
-        self.send(DbRequest::AuditEntries);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -277,19 +254,29 @@ pub(crate) fn spawn_db_worker(db_path: &Path) -> (DbDispatcher, mpsc::Receiver<D
 // Request processing
 // ---------------------------------------------------------------------------
 
+// Only compare versions read on this worker connection. If unavailable,
+// browsing falls back to a full refresh rather than trusting stale data.
+fn data_version(db: &Database) -> Option<i64> {
+    db.conn()
+        .pragma_query_value(None, "data_version", |row| row.get(0))
+        .ok()
+}
+
 /// Process a single DB request and produce a result.
 #[allow(clippy::too_many_lines)]
 fn process_request(db: &Database, request: DbRequest) -> DbResult {
     match request {
         // -- Reads --
-        DbRequest::Roots => match db.list_roots() {
-            Ok(roots) => DbResult::Roots(roots),
-            Err(e) => DbResult::Error {
-                context: "Roots",
-                message: e.to_string(),
-            },
-        },
-
+        DbRequest::Roots => {
+            let version = data_version(db);
+            match db.list_roots() {
+                Ok(roots) => DbResult::Roots(roots, version),
+                Err(e) => DbResult::Error {
+                    context: "Roots",
+                    message: e.to_string(),
+                },
+            }
+        }
         DbRequest::RootEntries { root_id } => match db.list_entries_by_root(root_id) {
             Ok(entries) => DbResult::RootEntries(entries),
             Err(e) => DbResult::Error {
@@ -299,10 +286,15 @@ fn process_request(db: &Database, request: DbRequest) -> DbResult {
         },
 
         DbRequest::DirEntries {
+            since: Some(version),
+            ..
+        } if data_version(db) != Some(version) => DbResult::RefreshRequired,
+        DbRequest::DirEntries {
             root_id,
             parent_path,
             expiration_days,
             sort_mode,
+            ..
         } => match db.list_entries_by_parent(root_id, &parent_path) {
             Ok(entries) => {
                 let mut rows: Vec<_> = entries
@@ -753,5 +745,38 @@ fn process_reset_root_timer(db: &Database, root_id: i64, audit: &WriteAudit) -> 
         Err(e) => DbResult::WriteFailed {
             message: format!("Failed to reset countdowns: {e}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browsing_reloads_dashboard_after_external_commit() -> color_eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.db");
+        let reader = Database::open(&path)?;
+        let writer = Database::open(&path)?;
+        let root_id = writer.insert_root(dir.path())?;
+        let DbResult::Roots(_, Some(version)) = process_request(&reader, DbRequest::Roots) else {
+            panic!("expected database version")
+        };
+        let browse = || {
+            process_request(
+                &reader,
+                DbRequest::DirEntries {
+                    root_id,
+                    parent_path: dir.path().to_owned(),
+                    expiration_days: 90,
+                    sort_mode: SortMode::Name,
+                    since: Some(version),
+                },
+            )
+        };
+        assert!(matches!(browse(), DbResult::DirEntries(_)));
+        writer.set_root_target_bytes(root_id, Some(1024))?;
+        assert!(matches!(browse(), DbResult::RefreshRequired));
+        Ok(())
     }
 }

@@ -391,6 +391,7 @@ pub struct App {
     /// Cached list of tracked roots. Updated on startup, add/remove root,
     /// and scan completion. Render reads this instead of querying the DB.
     pub(crate) roots: Vec<Root>,
+    data_version: Option<i64>,
 
     /// Cached entries for the currently selected root. Feeds lifecycle widget,
     /// expiration timeline, and quota pie chart. Updated on root selection
@@ -824,6 +825,7 @@ impl App {
             external_open_request: None,
             nearest_expiration: None,
             roots: Vec::new(),
+            data_version: None,
             root_entries: Vec::new(),
             dir_entries: Vec::new(),
             audit_entries: Vec::new(),
@@ -844,7 +846,6 @@ impl App {
         db_dispatcher: &dispatcher::DbDispatcher,
         ctx: &TuiContext,
     ) {
-        let config = ctx.config(self);
         let root_configs = self
             .roots
             .iter()
@@ -862,21 +863,44 @@ impl App {
         self.loading.dir_entries = !self.current_path.as_os_str().is_empty();
         self.loading.stats = true;
         self.loading.audit_entries = true;
-        db_dispatcher.dispatch_refresh_all(
-            self.current_root_id,
-            self.current_path(),
-            config.expiration_days,
-            root_configs,
-            self.sort_mode(),
-        );
+        db_dispatcher.send(dispatcher::DbRequest::Roots);
+        if let Some(root_id) = self.current_root_id {
+            db_dispatcher.send(dispatcher::DbRequest::RootEntries { root_id });
+            self.load_directory(ctx, root_id, None);
+        }
+        db_dispatcher.send(dispatcher::DbRequest::Stats { root_configs });
+        db_dispatcher.send(dispatcher::DbRequest::AuditEntries);
+    }
+
+    fn browse(&mut self, ctx: &TuiContext) {
+        if let (Some(root_id), Some(version)) = (self.current_root_id, self.data_version) {
+            self.load_directory(ctx, root_id, Some(version));
+        } else {
+            self.dispatch_refresh(ctx.db_dispatcher, ctx);
+        }
+    }
+
+    fn load_directory(&mut self, ctx: &TuiContext, root_id: i64, since: Option<i64>) {
+        if !self.current_path.as_os_str().is_empty() {
+            self.loading.dir_entries = true;
+            ctx.db_dispatcher.send(dispatcher::DbRequest::DirEntries {
+                root_id,
+                parent_path: self.current_path.clone(),
+                expiration_days: ctx.config(self).expiration_days,
+                sort_mode: self.sort_mode(),
+                since,
+            });
+        }
     }
 
     /// Apply a `DbResult` received from the worker to the cached App state.
     ///
     /// Clears the corresponding loading flag and updates the relevant field.
-    pub(crate) fn apply_db_result(&mut self, result: dispatcher::DbResult) {
+    pub(crate) fn apply_db_result(&mut self, result: dispatcher::DbResult, ctx: &TuiContext) {
         match result {
-            dispatcher::DbResult::Roots(roots) => {
+            dispatcher::DbResult::RefreshRequired => self.dispatch_refresh(ctx.db_dispatcher, ctx),
+            dispatcher::DbResult::Roots(roots, version) => {
+                self.data_version = version;
                 self.loading.roots = false;
                 self.roots = roots;
                 self.sidebar_len = self.roots.len();
@@ -1057,7 +1081,7 @@ impl App {
 
                 // Handle async DB results
                 Some(result) = db_result_rx.recv() => {
-                    self.apply_db_result(result);
+                    self.apply_db_result(result, &ctx);
                 }
 
                 // Handle refresh completion

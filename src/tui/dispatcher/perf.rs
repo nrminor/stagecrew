@@ -73,7 +73,7 @@ fn interactive() -> Result<()> {
         while let Ok(request) = rx.try_recv() {
             let result = process_request(&db, request);
             assert!(!matches!(result, DbResult::Error { .. }));
-            app.apply_db_result(result);
+            app.apply_db_result(result, &ctx);
         }
     };
     app.dispatch_refresh(&dispatcher, &ctx);

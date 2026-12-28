@@ -219,7 +219,7 @@ impl InputHandler {
                     SortMode::Name => SortMode::Modified,
                     SortMode::Modified => SortMode::Expiration,
                 };
-                app.dispatch_refresh(ctx.db_dispatcher, ctx);
+                app.browse(ctx);
             }
 
             // Selection mode (only when main panel is focused)
@@ -565,7 +565,7 @@ impl InputHandler {
                     app.focus_panel = FocusPanel::Sidebar;
                 } else {
                     app.navigate_up();
-                    app.dispatch_refresh(ctx.db_dispatcher, ctx);
+                    app.browse(ctx);
                 }
             }
         }
@@ -603,7 +603,7 @@ impl InputHandler {
                 if let Some(path) = nav_path {
                     app.exit_visual_mode();
                     app.navigate_into(path);
-                    app.dispatch_refresh(ctx.db_dispatcher, ctx);
+                    app.browse(ctx);
                 }
             }
         }
