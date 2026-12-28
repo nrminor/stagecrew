@@ -1781,6 +1781,18 @@ fn render_roots_list(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) 
     frame.render_widget(table, area);
 }
 
+/// Keep absolute indices for selection, search and the scrollbar. Only keyboard
+/// navigation follows the cursor; the mouse can scroll it off screen.
+fn viewport_start(offset: &mut usize, len: usize, height: usize, cursor: Option<usize>) -> usize {
+    if let Some(row) = cursor
+        && height > 0
+    {
+        *offset = (*offset).clamp((row + 1).saturating_sub(height), row);
+    }
+    *offset = (*offset).min(len.saturating_sub(height));
+    *offset
+}
+
 /// Render the main panel showing entries from the current path.
 // Allow: This function handles entry loading, sorting, and table rendering which are
 // sequential operations that form a cohesive rendering pipeline.
@@ -1850,10 +1862,20 @@ fn render_main_entry_panel(
     let viewport_height = area.height.saturating_sub(4) as usize; // borders + header + margin
     let gradient = fade_gradient();
 
+    let start = viewport_start(
+        app.entry_table_state.offset_mut(),
+        entry_rows.len(),
+        viewport_height,
+        app.ensure_cursor_visible.then_some(selected_idx),
+    );
+    app.ensure_cursor_visible = false;
+
     // Build entry table rows
     let rows: Vec<Row> = entry_rows
         .iter()
         .enumerate()
+        .skip(start)
+        .take(viewport_height)
         .map(|(idx, (entry, days_remaining))| {
             // Calculate fade percentage based on distance from cursor
             // Cursor row = 0% fade (full brightness), edge rows = up to 100% fade
@@ -2069,35 +2091,10 @@ fn render_main_entry_panel(
         )
         .highlight_spacing(HighlightSpacing::Never);
 
-    // Don't set selection on TableState - we handle row highlighting manually.
-    // This prevents ratatui from auto-scrolling to the selected row,
-    // allowing mouse scroll to control the viewport independently.
-    // We only use TableState for scroll offset management.
-
-    // Only scroll to follow cursor when keyboard navigation requested it.
-    // This allows mouse scrolling to move the viewport independently.
-    if app.ensure_cursor_visible {
-        let viewport_height = area.height.saturating_sub(4) as usize; // borders + header + margin
-        let current_offset = app.entry_table_state.offset();
-        if selected_idx < current_offset {
-            // Selection is above viewport - scroll up to show it
-            *app.entry_table_state.offset_mut() = selected_idx;
-        } else if selected_idx >= current_offset + viewport_height && viewport_height > 0 {
-            // Selection is below viewport - scroll down to show it
-            *app.entry_table_state.offset_mut() = selected_idx.saturating_sub(viewport_height) + 1;
-        }
-        app.ensure_cursor_visible = false;
-    }
-
-    // Store area for mouse hit-testing
     app.entry_table_area = area;
+    // The rows are already windowed; applying the offset again would skip them.
+    frame.render_widget(table, area);
 
-    // Render the table
-    frame.render_stateful_widget(table, area, &mut app.entry_table_state);
-
-    // Render the scrollbar (inside the border, on the right edge)
-    // Only render if there's content to scroll
-    let viewport_height = area.height.saturating_sub(4) as usize; // borders + header + margin
     if entry_rows.len() > viewport_height {
         // content_length is the scrollable range: max_offset + 1 so position 0..=max_offset maps correctly
         let max_offset = entry_rows.len().saturating_sub(viewport_height);
@@ -2362,12 +2359,23 @@ fn render_audit_log(app: &mut App, frame: &mut Frame, area: ratatui::layout::Rec
 
     let entries = &app.audit_entries;
 
+    let viewport_height = area.height.saturating_sub(4) as usize;
+    let start = viewport_start(
+        app.audit_table_state.offset_mut(),
+        entries.len(),
+        viewport_height,
+        app.ensure_cursor_visible.then_some(selected_idx),
+    );
+    app.ensure_cursor_visible = false;
+
     // Build table rows with distance-based fade similar to the main panel.
     let gradient = fade_gradient();
     let max_dist = entries.len().saturating_sub(1).max(1);
     let rows: Vec<Row> = entries
         .iter()
         .enumerate()
+        .skip(start)
+        .take(viewport_height)
         .map(|(idx, entry)| {
             let is_selected = idx == selected_idx;
             let distance = idx.abs_diff(selected_idx);
@@ -2465,37 +2473,10 @@ fn render_audit_log(app: &mut App, frame: &mut Frame, area: ratatui::layout::Rec
         )
         .highlight_spacing(HighlightSpacing::Never);
 
-    // Don't set selection on TableState - we handle row highlighting manually.
-    // This prevents ratatui from auto-scrolling to the selected row,
-    // allowing mouse scroll to control the viewport independently.
-
-    // Only scroll to follow cursor when keyboard navigation requested it.
-    if app.ensure_cursor_visible {
-        let viewport_height = area.height.saturating_sub(4) as usize; // borders + header + margin
-        let current_offset = app.audit_table_state.offset();
-        if selected_idx < current_offset {
-            // Selection is above viewport - scroll up to show it
-            *app.audit_table_state.offset_mut() = selected_idx;
-        } else if selected_idx >= current_offset + viewport_height && viewport_height > 0 {
-            // Selection is below viewport - scroll down to show it
-            *app.audit_table_state.offset_mut() = selected_idx.saturating_sub(viewport_height) + 1;
-        }
-        // Note: flag is cleared by entry panel render, which runs first in FileList view.
-        // For AuditLog view, we clear it here.
-        if app.view() == super::View::AuditLog {
-            app.ensure_cursor_visible = false;
-        }
-    }
-
-    // Store area for mouse hit-testing
     app.audit_table_area = area;
+    // The rows are already windowed; applying the offset again would skip them.
+    frame.render_widget(table, area);
 
-    // Render the table
-    frame.render_stateful_widget(table, area, &mut app.audit_table_state);
-
-    // Render the scrollbar (inside the border, on the right edge)
-    // Only render if there's content to scroll
-    let viewport_height = area.height.saturating_sub(4) as usize; // borders + header + margin
     if entries.len() > viewport_height {
         // content_length is the scrollable range: max_offset + 1 so position 0..=max_offset maps correctly
         let max_offset = entries.len().saturating_sub(viewport_height);
@@ -3469,6 +3450,17 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn viewport_follows_keyboard_but_not_mouse_and_clamps_on_resize() {
+        let mut offset = 20;
+        assert_eq!(viewport_start(&mut offset, 100, 10, None), 20);
+        assert_eq!(viewport_start(&mut offset, 100, 10, Some(5)), 5);
+        assert_eq!(viewport_start(&mut offset, 100, 10, Some(99)), 90);
+        assert_eq!(viewport_start(&mut offset, 100, 30, None), 70);
+        assert_eq!(viewport_start(&mut offset, 2, 30, None), 0);
+        assert_eq!(viewport_start(&mut offset, 0, 0, None), 0);
+    }
 
     // Helper to create a minimal Entry for testing (file)
     fn test_entry(path: &str, size_bytes: i64, mtime: Option<i64>) -> crate::db::Entry {
