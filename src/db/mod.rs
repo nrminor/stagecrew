@@ -634,7 +634,12 @@ impl Database {
                      WHEN entries.status = 'removed' THEN NULL
                      ELSE entries.deferred_until
                  END,
-                 updated_at = strftime('%s', 'now')",
+                 updated_at = strftime('%s', 'now')
+             WHERE entries.status = 'removed'
+                OR entries.parent_path IS NOT excluded.parent_path
+                OR entries.is_dir IS NOT excluded.is_dir
+                OR entries.size_bytes IS NOT excluded.size_bytes
+                OR entries.mtime IS NOT excluded.mtime",
         )?.execute((root_id, &*path_str, &*parent_path_str, is_dir, size_bytes, mtime))?;
         Ok(())
     }
@@ -1051,7 +1056,7 @@ impl Database {
              SET status = 'ignored',
                  updated_at = strftime('%s', 'now')
              WHERE e.root_id = ?1
-               AND e.status != 'removed'
+               AND e.status NOT IN ('removed', 'ignored')
                AND EXISTS (
                    SELECT 1
                    FROM entries AS d
@@ -2191,6 +2196,32 @@ mod tests {
     }
 
     #[test]
+    fn rescan_writes_only_changed_or_revived_entries() -> color_eyre::Result<()> {
+        let (_temp, db) = temp_database();
+        let parent = Path::new("/data");
+        let file = parent.join("a");
+        let root = db.insert_root(parent)?;
+        let upsert = |mtime| db.upsert_entry(root, &file, parent, false, 10, mtime);
+        let id = upsert(None)?;
+        db.update_entry_status(id, "approved")?;
+        for (mtime, writes) in [(None, 0), (Some(1), 1), (Some(1), 0), (None, 1)] {
+            assert_eq!(upsert(mtime)?, id);
+            assert_eq!(db.conn().changes(), writes);
+        }
+        assert_eq!(
+            db.get_entry_by_path(&file)?.expect("approved entry").status,
+            "approved"
+        );
+        db.update_entry_status(id, "removed")?;
+        assert_eq!(upsert(None)?, id);
+        assert_eq!(
+            db.get_entry_by_path(&file)?.expect("revived entry").status,
+            "tracked"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn upsert_entry_preserves_tracked_since() {
         let (_temp, db) = temp_database();
 
@@ -2766,7 +2797,12 @@ mod tests {
         let updated = db
             .enforce_ignored_directory_inheritance(root_id)
             .expect("enforce inheritance");
-        assert!(updated >= 2, "directory and descendant should be ignored");
+        assert_eq!(updated, 1, "only the new descendant needs a write");
+        assert_eq!(
+            db.enforce_ignored_directory_inheritance(root_id)
+                .expect("repeat inheritance"),
+            0
+        );
 
         let descendant = db
             .get_entry_by_path(Path::new("/data/archive/new.txt"))
