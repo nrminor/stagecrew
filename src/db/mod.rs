@@ -610,7 +610,7 @@ impl Database {
     ) -> Result<()> {
         let path_str = path.to_string_lossy();
         let parent_path_str = parent_path.to_string_lossy();
-        self.conn.execute(
+        self.conn.prepare_cached(
             "INSERT INTO entries (root_id, path, parent_path, is_dir, size_bytes, mtime, tracked_since, countdown_start)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%s', 'now'), strftime('%s', 'now'))
              ON CONFLICT(root_id, path) DO UPDATE SET
@@ -635,8 +635,7 @@ impl Database {
                      ELSE entries.deferred_until
                  END,
                  updated_at = strftime('%s', 'now')",
-            (root_id, &*path_str, &*parent_path_str, is_dir, size_bytes, mtime),
-        )?;
+        )?.execute((root_id, &*path_str, &*parent_path_str, is_dir, size_bytes, mtime))?;
         Ok(())
     }
 
@@ -952,12 +951,14 @@ impl Database {
     ///
     /// Returns an error if the entry doesn't exist or the operation fails.
     pub fn update_entry_status(&self, entry_id: i64, new_status: &str) -> Result<()> {
-        let rows_affected = self.conn.execute(
-            "UPDATE entries
+        let rows_affected = self
+            .conn
+            .prepare_cached(
+                "UPDATE entries
              SET status = ?1, updated_at = strftime('%s', 'now')
              WHERE id = ?2",
-            (new_status, entry_id),
-        )?;
+            )?
+            .execute((new_status, entry_id))?;
 
         if rows_affected == 0 {
             return Err(Error::Config(format!("Entry with id {entry_id} not found")));

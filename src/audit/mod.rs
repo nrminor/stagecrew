@@ -161,10 +161,10 @@ impl<'a> AuditService<'a> {
     /// Returns an error if the underlying audit database insert fails.
     pub fn record_event(&self, event: &AuditEvent<'_>) -> Result<()> {
         let target_path_str = event.target_path.map(|p| p.to_string_lossy());
-        self.db.conn().execute(
+        self.db.conn().prepare_cached(
             "INSERT INTO audit_log (user, action, target_path, details, entry_id, actor_source, root_id, outcome, status_before, status_after)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
+        )?.execute(params![
                 event.user,
                 event.action.as_str(),
                 target_path_str.as_deref(),
