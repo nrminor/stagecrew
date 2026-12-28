@@ -12,7 +12,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   create-release:
-    name: Create Release
+    name: Prepare draft release
     needs: [ci-stable]
     runs-on: ubuntu-latest
     permissions:
@@ -39,7 +39,7 @@ jobs:
       - name: Generate JSON schema
         run: just generate-schema
 
-      - name: Create Release
+      - name: Create draft release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -47,7 +47,7 @@ jobs:
           if [[ "${{ github.ref_name }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+- ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          gh release create "${{ github.ref_name }}" \
+          gh release create "${{ github.ref_name }}" --draft --verify-tag \
             --title "Release ${{ github.ref_name }}" \
             --notes-file CHANGES.md \
             $PRERELEASE_FLAG
@@ -65,6 +65,7 @@ jobs:
     permissions:
       contents: write
     strategy:
+      fail-fast: false
       matrix:
         include:
           # Native Linux builds on ubuntu
@@ -83,12 +84,14 @@ jobs:
             target: aarch64-unknown-linux-musl
             use_cross: true
           
-          # Native macOS builds
-          - os: macos-14  # Intel
+          # Xcode can build both targets without depending on ARM runner capacity.
+          - os: macos-26-intel
             target: x86_64-apple-darwin
+            apple_arch: x86_64
             use_cross: false
-          - os: macos-latest  # ARM
+          - os: macos-26-intel
             target: aarch64-apple-darwin
+            apple_arch: arm64
             use_cross: false
 
     steps:
@@ -122,6 +125,10 @@ jobs:
         run: |
           cargo build --release --target ${{ matrix.target }}
       
+      - name: Verify macOS binary architecture
+        if: runner.os == 'macOS'
+        run: lipo -verify_arch ${{ matrix.apple_arch }} target/${{ matrix.target }}/release/stagecrew
+
       - name: Package
         run: |
           cd target/${{ matrix.target }}/release
@@ -134,3 +141,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "${{ github.ref_name }}" "${{ env.ASSET_PATH }}" --clobber
+
+  publish-release:
+    name: Publish complete release
+    needs: build-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish after all platform uploads succeed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --draft=false
